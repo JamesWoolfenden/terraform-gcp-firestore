@@ -1,0 +1,80 @@
+{
+  "scan_date": "2026-09-08T00:00:00Z",
+  "scan_path": ".",
+  "findings": [
+    {
+      "id": "HOLDEN_AI_001",
+      "status": "suppressed",
+      "first_seen": "2026-09-08",
+      "last_seen": "2026-09-08",
+      "suppression_reason": "Accepted risk: JamesWoolfenden/.github is self-owned and the floating @main ref is intentional so every module repo tracks the central workflow without a per-repo bump. Reviewed and accepted 2026-09-08.",
+      "principle": "supply-chain",
+      "severity": "MEDIUM",
+      "confidence": "high",
+      "title": "Both workflows execute a mutable @main reusable workflow while holding GCP OIDC and repo-write credentials, and the pinning check is suppressed with a non-specific reason",
+      "file": ".github/workflows/verify.yml",
+      "line": 20,
+      "resource": "workflow.verify.jobs.verify",
+      "related_resources": [
+        ".github/workflows/pull_request.yml:18 (jobs.pr)",
+        "JamesWoolfenden/.github/.github/workflows/terraform-verify-gcp.yml@main",
+        "JamesWoolfenden/.github/.github/workflows/terraform-pr-gcp.yml@main"
+      ],
+      "explanation": "Both workflows call a reusable workflow at the mutable ref @main, and both suppress HLD_CI_017 (supply-chain, HIGH) with the reason 'By Design' - a blanket justification that does not name the specific fact making it safe. The deterministic engine stops at the suppression and never evaluates what the calling job hands over: verify.yml grants id-token: write AND contents: write and fires on every push to master, so whatever sits at JamesWoolfenden/.github@main at that instant runs with a GCP OIDC deployment credential and push access to this repo. The self-owned trust boundary lowers likelihood but not blast radius: a single bad push or account compromise of the shared .github repo executes with deploy credentials across every module repo that calls it, with no per-repo change and no review gate.",
+      "remediation": "Pin both calls to a commit SHA with the branch as a trailing comment (uses: JamesWoolfenden/.github/.github/workflows/terraform-verify-gcp.yml@<sha> # main), and let Dependabot bump it. If the floating ref is genuinely intentional, replace 'By Design' with the specific reason and the compensating control (e.g. branch protection plus required review on JamesWoolfenden/.github main), so the accepted risk is auditable. Separately, drop verify.yml to contents: read unless the reusable workflow actually commits back.",
+      "supersedes": "HLD_CI_017",
+      "fixable": false
+    },
+    {
+      "id": "HOLDEN_AI_002",
+      "status": "fixed",
+      "first_seen": "2026-09-08",
+      "last_seen": "2026-09-08",
+      "suppression_reason": null,
+      "principle": "reliability",
+      "severity": "LOW",
+      "confidence": "medium",
+      "title": "Firestore CMEK creation races GCP IAM propagation despite the depends_on ordering",
+      "file": "example/examplea/module.firestore.tf",
+      "line": 10,
+      "resource": "module.firestore",
+      "related_resources": [
+        "google_kms_crypto_key_iam_member.firestore_service_agent",
+        "google_project_service_identity.firestore"
+      ],
+      "explanation": "The depends_on correctly orders the KMS grant before the database, but GCP IAM writes return success 30-60s before the permission is actually enforceable. google_firestore_database validates CMEK access at create time, so a first apply from clean state can still fail with a permission-denied on the key even though Terraform's graph order is right. A rules engine cannot see this: every resource and the ordering edge are individually correct, and the failure is a property of GCP's IAM consistency model rather than of any attribute. Principle is a best-fit tag - this is apply-time correctness, not a security gap.",
+      "remediation": "Insert a time_sleep between the IAM grant and the module so the grant has propagated before the database is created.",
+      "fixable": true,
+      "fix": "resource \"time_sleep\" \"wait_for_kms_iam\" {\n  depends_on      = [google_kms_crypto_key_iam_member.firestore_service_agent]\n  create_duration = \"60s\"\n}\n\n# then in module.firestore.tf:\n#   depends_on = [time_sleep.wait_for_kms_iam]"
+    },
+    {
+      "id": "HOLDEN_AI_003",
+      "status": "fixed",
+      "first_seen": "2026-09-08",
+      "last_seen": "2026-09-08",
+      "suppression_reason": null,
+      "principle": "maintainability",
+      "severity": "LOW",
+      "confidence": "high",
+      "title": "kms_key_name is marked sensitive, hiding which CMEK key encrypts the database from every plan review",
+      "file": "variables.tf",
+      "line": 37,
+      "resource": "variable.kms_key_name",
+      "related_resources": [
+        "google_firestore_database.main"
+      ],
+      "explanation": "A Cloud KMS key resource path is an identifier, not a credential - knowing it grants nothing without IAM on the key, exactly like an ARN or an SSM path. Marking it sensitive = true makes Terraform render it as (sensitive value) in plan output, so the single most security-relevant input to this module - which key encrypts the data - becomes the one thing a reviewer cannot see in a diff. A key swap, a wrong-project key, or a downgrade to a less-protected key all pass review invisibly, and the sensitivity propagates to anything derived from the variable. This is the inverse of the mistake secret scanners make: here a reference to a key has been treated as the key itself.",
+      "remediation": "Remove sensitive = true from variable.kms_key_name so CMEK key changes are visible in plan diffs. The validation block and description stay as they are.",
+      "fixable": true,
+      "fix": "variable \"kms_key_name\" {\n  type        = string\n  description = \"Resource name of the Cloud KMS key used to encrypt the Firestore database (CMEK)\"\n\n  validation {\n    condition     = length(trimspace(var.kms_key_name)) > 0\n    error_message = \"var.kms_key_name must be a non-empty string\"\n  }\n}"
+    }
+  ],
+  "suggested_policies": [
+    {
+      "rationale": "holden has HLD_AWS_087 requiring a KMS deletion window of at least 7 days, but no GCP equivalent - coverage_by_type for google_kms_crypto_key lists only HLD_GCP_017 (rotation), HLD_GCP_019 (labels) and HLD_TF_041 (prevent_destroy). GCP allows destroy_scheduled_duration as low as 24h, and for a CMEK key protecting a Firestore database, destroying the key permanently destroys the data - a short window collapses the recovery period for an accidental or malicious destroy request. The attribute is a single duration string, so the check is unambiguous, and omitting it is safe (GCP defaults to 30 days), which the any/absent branch preserves.",
+      "yaml": "id: HLD_PROPOSED_001\nname: Cloud KMS keys must not shorten the scheduled destroy window below 7 days\nprinciple: key-management\nseverity: MEDIUM\nmessage: destroy_scheduled_duration is shorter than 7 days; a destroyed KMS key permanently destroys all data it encrypts\nrationale: |\n  destroy_scheduled_duration controls how long a KMS key version sits in\n  DESTROY_SCHEDULED before it is irreversibly destroyed. GCP permits values as\n  low as 24h. Because destroying a key permanently destroys every ciphertext it\n  protects, a short window leaves almost no time to detect and cancel an\n  accidental or malicious destroy request. Omitting the attribute is safe --\n  GCP defaults to 30 days -- so only explicitly shortened windows fail.\n  This is the GCP counterpart to HLD_AWS_087.\nremediation: |\n  Remove the shortened destroy_scheduled_duration to take the 30 day default,\n  or raise it to at least 7 days:\n\n    resource \"google_kms_crypto_key\" \"example\" {\n      name                       = \"example-key\"\n      key_ring                   = google_kms_key_ring.example.id\n      destroy_scheduled_duration = \"2592000s\"\n    }\nresources:\n  google_kms_crypto_key:\n    any:\n      - path: destroy_scheduled_duration\n        absent: true\n      - path: destroy_scheduled_duration\n        duration_gte: \"604800s\"",
+      "verified": "Validated with holden validate-policy (OK) and behaviour-tested against a 4-case fixture: absent PASS, 2592000s PASS, 604800s boundary PASS, 86400s FAIL. 0 unknowns. Note: the message override is ignored by holden scan output (see holden bug note) — kept because it is schema-valid and correct once fixed."
+    }
+  ],
+  "suggested_suppressions": []
+}
